@@ -1,0 +1,71 @@
+name: Publish Arch packages
+on:
+  push:
+    branches: [main]
+    paths: [PKGBUILD, .SRCINFO, LICENSE, 'scripts/**', '.ci/**', '.github/workflows/publish.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: aur-publish
+  cancel-in-progress: false
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests
+      - run: bash scripts/check.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch-packages
+          path: .artifacts/*.pkg.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+  publish:
+    permissions:
+      contents: write
+    needs: check
+    runs-on: ubuntu-latest
+    environment: aur
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Configure the AUR publishing key
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          test -n "$AUR_SSH_PRIVATE_KEY"
+          install -dm700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/aur
+          chmod 600 ~/.ssh/aur
+          cp .ci/aur-known-hosts ~/.ssh/known_hosts
+          printf 'Host aur.archlinux.org\n  User aur\n  IdentityFile ~/.ssh/aur\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n' > ~/.ssh/config
+      - run: bash scripts/publish.sh
+      - name: Remove publishing key
+        if: always()
+        run: rm -f ~/.ssh/aur
+      - uses: actions/download-artifact@v4
+        with:
+          name: arch-packages
+          path: packages
+      - name: Publish versioned packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(awk -F= '/^pkgver=/{print $2}' PKGBUILD)
+          revision=$(awk -F= '/^pkgrel=/{print $2}' PKGBUILD)
+          tag="v$version-$revision"
+          cd packages
+          sha256sum *.pkg.tar.zst > SHA256SUMS
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --draft --target "$GITHUB_SHA" --title "Infinitary $version-$revision" --notes "Arch Linux packages for [Infinitary $version](https://github.com/infinitary-labs/infinitary-apps/releases/tag/v$version)."
+          fi
+          if [[ $(gh release view "$tag" --json isDraft --jq .isDraft) == true ]]; then
+            gh release upload "$tag" *.pkg.tar.zst SHA256SUMS --clobber
+            gh release edit "$tag" --draft=false
+          fi

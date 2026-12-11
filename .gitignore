@@ -1,0 +1,6 @@
+/src/
+/pkg/
+/.artifacts/
+/*.tar.zst
+__pycache__/
+/*.deb
